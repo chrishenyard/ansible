@@ -1,0 +1,36 @@
+- name: Prepare LVM-backed storage for PostgreSQL
+  hosts: all
+  become: true
+
+  vars_files:
+    - vars.yml
+
+  tasks:
+    - name: Ensure mount point exists
+      ansible.builtin.file:
+        path: "{{ pg_mount_path }}"
+        state: directory
+        mode: "0755"
+
+    - name: Create filesystem on LVM logical volume
+      ansible.builtin.filesystem:
+        fstype: "{{ pg_filesystem_type }}"
+        dev: "{{ pg_lvm_device }}"
+      when: pg_create_filesystem | default(false)
+
+    - name: Mount PostgreSQL LVM volume
+      ansible.builtin.mount:
+        path: "{{ pg_mount_path }}"
+        src: "{{ pg_lvm_device }}"
+        fstype: "{{ pg_filesystem_type }}"
+        opts: defaults
+        state: mounted
+
+    - name: Ensure PostgreSQL data directory parent exists
+      ansible.builtin.file:
+        path: "{{ pg_data_dir | dirname }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+      ignore_errors: true

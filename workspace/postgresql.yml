@@ -1,0 +1,115 @@
+- name: Install and configure PostgreSQL on LVM-backed storage
+  hosts: all
+  become: true
+
+  vars_files:
+    - vars.yml
+
+  pre_tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: Install required packages
+      ansible.builtin.apt:
+        name:
+          - "postgresql-{{ pg_version }}"
+          - postgresql-contrib
+          - python3-psycopg2
+        state: present
+
+  tasks:
+    - name: Ensure PostgreSQL service is stopped before cluster rebuild
+      ansible.builtin.service:
+        name: postgresql
+        state: stopped
+      failed_when: false
+
+    - name: Ensure PostgreSQL data directory parent exists
+      ansible.builtin.file:
+        path: "{{ pg_data_dir | dirname }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Check whether cluster data directory already exists
+      ansible.builtin.stat:
+        path: "{{ pg_data_dir }}/PG_VERSION"
+      register: pg_cluster_dir
+
+    - name: Check whether default cluster config exists
+      ansible.builtin.stat:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+      register: pg_cluster_conf
+
+    - name: Drop default PostgreSQL cluster
+      ansible.builtin.command:
+        cmd: "pg_dropcluster --stop {{ pg_version }} {{ pg_cluster_name }}"
+      when:
+        - not pg_cluster_dir.stat.exists
+        - pg_cluster_conf.stat.exists
+      changed_when: true
+
+    - name: Create PostgreSQL cluster on LVM-backed data directory
+      ansible.builtin.command:
+        cmd: >-
+          pg_createcluster
+          --datadir={{ pg_data_dir }}
+          {{ pg_version }}
+          {{ pg_cluster_name }}
+      args:
+        creates: "{{ pg_data_dir }}/PG_VERSION"
+
+    - name: Ensure ownership of PostgreSQL mount path
+      ansible.builtin.file:
+        path: "{{ pg_mount_path }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        recurse: true
+
+    - name: Configure postgresql.conf to listen on all interfaces
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+        regexp: "^listen_addresses"
+        line: "listen_addresses = '*'"
+      notify: restart postgresql
+
+    - name: Allow remote connections in pg_hba.conf
+      become_user: postgres
+      community.postgresql.postgresql_pg_hba:
+        dest: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/pg_hba.conf"
+        contype: host
+        users: all
+        databases: all
+        address: "{{ pg_allowed_cidr }}"
+        method: scram-sha-256
+      notify: restart postgresql
+
+    - name: Ensure PostgreSQL is started and enabled
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Create PostgreSQL admin user
+      community.postgresql.postgresql_user:
+        name: "{{ admin_user }}"
+        password: "{{ admin_password }}"
+        role_attr_flags: "LOGIN,SUPERUSER,CREATEROLE,CREATEDB,REPLICATION,BYPASSRLS"
+        state: present
+      become_user: postgres
+
+    - name: Create PostgreSQL application database
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ admin_user }}"
+        state: present
+      become_user: postgres
+
+  handlers:
+    - name: restart postgresql
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted

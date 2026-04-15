@@ -1,0 +1,22 @@
+services:
+  ansible:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - USERNAME=${USERNAME}  
+    cap_add:
+      - NET_RAW
+    container_name: ansible
+    network_mode: host
+    stdin_open: true
+    tty: true
+    working_dir: /workspace
+    volumes:
+      - ./workspace:/workspace
+      - ~/.ssh:/home/ansible/.ssh:ro
+    environment:
+      ANSIBLE_HOST_KEY_CHECKING: "False"
+      ANSIBLE_CONFIG: /workspace/ansible.cfg
+    command: /bin/sh
+
