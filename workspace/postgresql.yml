@@ -55,6 +55,10 @@
       ansible.builtin.command:
         cmd: >-
           pg_createcluster
+          --encoding UTF-8
+          --locale=en_US.UTF-8
+          --lc-collate=en_US.UTF-8
+          --lc-ctype=en_US.UTF-8
           --datadir={{ pg_data_dir }}
           {{ pg_version }}
           {{ pg_cluster_name }}

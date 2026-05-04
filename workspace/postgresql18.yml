@@ -1,0 +1,394 @@
+---
+- name: Install and configure PostgreSQL 18 on LVM-backed storage
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - vars.yml
+
+  pre_tasks:
+    - name: Validate required PostgreSQL variables
+      ansible.builtin.assert:
+        that:
+          - pg_version | string | length > 0
+          - pg_cluster_name | string | length > 0
+          - pg_mount_path is defined
+          - pg_allowed_cidr is defined
+          - admin_user is defined
+          - admin_password is defined
+          - db_name is defined
+        fail_msg: >-
+          Missing one or more required variables. Define pg_mount_path,
+          pg_allowed_cidr, admin_user, admin_password, and db_name in vars.yml.
+
+    - name: Install base dependencies
+      ansible.builtin.apt:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg
+          - locales
+          - postgresql-common
+        state: present
+        update_cache: true
+
+    - name: Ensure requested locale exists in locale.gen
+      ansible.builtin.lineinfile:
+        path: /etc/locale.gen
+        regexp: '^#?\s*{{ pg_locale | regex_escape }}\s+UTF-8$'
+        line: '{{ pg_locale }} UTF-8'
+        state: present
+      register: locale_gen_file
+
+    - name: Generate requested locale
+      ansible.builtin.command: locale-gen {{ pg_locale }}
+      when: locale_gen_file.changed
+      changed_when: true
+
+    - name: Ensure PGDG key directory exists
+      ansible.builtin.file:
+        path: "{{ pgdg_key_path | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download PostgreSQL PGDG repository signing key
+      ansible.builtin.get_url:
+        url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        dest: "{{ pgdg_key_path }}"
+        mode: "0644"
+        force: true
+
+    - name: Configure PostgreSQL PGDG apt repository
+      ansible.builtin.copy:
+        dest: "{{ pgdg_sources_path }}"
+        mode: "0644"
+        content: |
+          Types: deb
+          URIs: https://apt.postgresql.org/pub/repos/apt
+          Suites: {{ ansible_distribution_release }}-pgdg
+          Components: main
+          Signed-By: {{ pgdg_key_path }}
+      register: pgdg_repo
+
+    - name: Update apt cache after PGDG repo changes
+      ansible.builtin.apt:
+        update_cache: true
+      when: pgdg_repo.changed
+
+    - name: Check whether postgresql-{{ pg_version }} is available
+      ansible.builtin.command: apt-cache policy postgresql-{{ pg_version }}
+      register: pg_package_policy
+      changed_when: false
+
+    - name: Fail if PostgreSQL {{ pg_version }} package is unavailable
+      ansible.builtin.fail:
+        msg: >-
+          postgresql-{{ pg_version }} is not available for {{ ansible_distribution_release }}.
+          Confirm the PGDG repository supports this Ubuntu/Debian codename and run:
+          apt-cache policy postgresql-{{ pg_version }}
+      when: "'Candidate: (none)' in pg_package_policy.stdout"
+
+    - name: Disable automatic default cluster creation before version install
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql-common/createcluster.conf
+        regexp: '^#?create_main_cluster\s*='
+        line: 'create_main_cluster = false'
+        create: true
+        mode: "0644"
+
+    - name: Install PostgreSQL {{ pg_version }} packages
+      ansible.builtin.apt:
+        name:
+          - "postgresql-{{ pg_version }}"
+          - "postgresql-client-{{ pg_version }}"
+          - postgresql-contrib
+          - python3-psycopg2
+        state: present
+        update_cache: true
+
+  tasks:
+    - name: Ensure PostgreSQL service is stopped before optional cluster rebuild work
+      ansible.builtin.service:
+        name: postgresql
+        state: stopped
+      failed_when: false
+      when: pg_rebuild_cluster | bool
+
+    # Important: pg_ctlcluster reads /etc/postgresql/<version>/<cluster>/postgresql.conf.
+    # If that file contains an old data_directory, for example /pgdata/postgresql/16/main,
+    # the cluster will keep trying to start against that stale path even when pg_expected_data_dir
+    # is correct. When pg_rebuild_cluster=true, remove the registered cluster/config first.
+    - name: Drop any existing PostgreSQL {{ pg_version }}/{{ pg_cluster_name }} cluster when rebuilding
+      ansible.builtin.command: >-
+        pg_dropcluster --stop {{ pg_version }} {{ pg_cluster_name }}
+      register: pg_dropcluster_rebuild
+      changed_when: pg_dropcluster_rebuild.rc == 0
+      failed_when:
+        - pg_dropcluster_rebuild.rc != 0
+        - "'specified cluster does not exist' not in (pg_dropcluster_rebuild.stderr | default(''))"
+        - "'does not exist' not in (pg_dropcluster_rebuild.stderr | default(''))"
+      when: pg_rebuild_cluster | bool
+
+    - name: Remove stale PostgreSQL cluster configuration directory when rebuilding
+      ansible.builtin.file:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}"
+        state: absent
+      when: pg_rebuild_cluster | bool
+
+    - name: Remove expected PostgreSQL data directory when rebuilding
+      ansible.builtin.file:
+        path: "{{ pg_expected_data_dir }}"
+        state: absent
+      when: pg_rebuild_cluster | bool
+
+    - name: Ensure PostgreSQL data directory parent exists
+      ansible.builtin.file:
+        path: "{{ pg_expected_data_dir | dirname }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Ensure PostgreSQL mount path ownership
+      ansible.builtin.file:
+        path: "{{ pg_mount_path }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+        recurse: true
+
+    - name: Check whether target cluster data directory exists
+      ansible.builtin.stat:
+        path: "{{ pg_expected_data_dir }}/PG_VERSION"
+      register: pg_cluster_dir
+
+    - name: Check registered PostgreSQL clusters
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: pg_lsclusters_result
+      changed_when: false
+      failed_when: false
+
+    - name: Set cluster registration fact
+      ansible.builtin.set_fact:
+        pg_cluster_registered: '{{ (pg_lsclusters_result.stdout_lines | default([])) | select("match", "^" ~ pg_version ~ "\\s+" ~ pg_cluster_name ~ "\\s+") | list | length > 0 }}'
+        pg_registered_cluster_line: '{{ ((pg_lsclusters_result.stdout_lines | default([])) | select("match", "^" ~ pg_version ~ "\\s+" ~ pg_cluster_name ~ "\\s+") | list | first) | default("") }}'
+
+    - name: Set registered cluster data directory fact
+      ansible.builtin.set_fact:
+        pg_registered_data_dir: '{{ (pg_registered_cluster_line.split() | length >= 6) | ternary(pg_registered_cluster_line.split()[5], "") }}'
+
+    - name: Fail if registered cluster points to the wrong data directory
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL {{ pg_version }}/{{ pg_cluster_name }} is registered, but it points to
+          {{ pg_registered_data_dir }} instead of {{ pg_expected_data_dir }}. This is usually
+          caused by vars.yml still using an old PostgreSQL 16 path such as
+          /pgdata/postgresql/16/main, or by a previous partial cluster create.
+          If this is a fresh server and there is no PostgreSQL data to keep, set
+          pg_rebuild_cluster=true and rerun once. Then set it back to false.
+      when:
+        - pg_cluster_registered | bool
+        - pg_registered_data_dir | length > 0
+        - pg_registered_data_dir != pg_expected_data_dir
+        - not (pg_rebuild_cluster | bool)
+
+    - name: Drop mismatched registered cluster only when explicitly rebuilding
+      ansible.builtin.command: >-
+        pg_dropcluster --stop {{ pg_version }} {{ pg_cluster_name }}
+      when:
+        - pg_rebuild_cluster | bool
+        - pg_cluster_registered | bool
+        - pg_registered_data_dir | length > 0
+        - pg_registered_data_dir != pg_expected_data_dir
+      changed_when: true
+
+    - name: Refresh registered PostgreSQL clusters after mismatched drop
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: pg_lsclusters_result
+      changed_when: false
+      failed_when: false
+      when:
+        - pg_rebuild_cluster | bool
+        - pg_cluster_registered | bool
+        - pg_registered_data_dir | length > 0
+        - pg_registered_data_dir != pg_expected_data_dir
+
+    - name: Refresh cluster registration fact after mismatched drop
+      ansible.builtin.set_fact:
+        pg_cluster_registered: '{{ (pg_lsclusters_result.stdout_lines | default([])) | select("match", "^" ~ pg_version ~ "\\s+" ~ pg_cluster_name ~ "\\s+") | list | length > 0 }}'
+      when:
+        - pg_rebuild_cluster | bool
+        - pg_registered_data_dir | length > 0
+        - pg_registered_data_dir != pg_expected_data_dir
+
+    - name: Check whether cluster config exists
+      ansible.builtin.stat:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+      register: pg_cluster_conf
+
+    - name: Stop if data directory exists but cluster is not registered
+      ansible.builtin.fail:
+        msg: >-
+          {{ pg_expected_data_dir }}/PG_VERSION exists, but PostgreSQL does not have a registered
+          {{ pg_version }}/{{ pg_cluster_name }} cluster and
+          /etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf is missing.
+          This usually means a previous run partially created the data directory.
+          Either remove the incomplete data directory if it contains no real data, or set
+          pg_rebuild_cluster=true only if you intentionally want to rebuild it.
+      when:
+        - pg_cluster_dir.stat.exists
+        - not (pg_cluster_registered | bool)
+        - not pg_cluster_conf.stat.exists
+        - not (pg_rebuild_cluster | bool)
+
+    - name: Drop existing cluster only when explicitly requested
+      ansible.builtin.command: >-
+        pg_dropcluster --stop {{ pg_version }} {{ pg_cluster_name }}
+      when:
+        - pg_rebuild_cluster | bool
+        - pg_cluster_registered | bool
+      changed_when: true
+
+    - name: Remove old data directory only when explicitly rebuilding
+      ansible.builtin.file:
+        path: "{{ pg_expected_data_dir }}"
+        state: absent
+      when:
+        - pg_rebuild_cluster | bool
+        - pg_cluster_dir.stat.exists
+
+    - name: Refresh cluster config check after optional rebuild cleanup
+      ansible.builtin.stat:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+      register: pg_cluster_conf_after_cleanup
+
+    - name: Create PostgreSQL {{ pg_version }} cluster with requested locale/collation/encoding
+      ansible.builtin.command: >-
+        pg_createcluster
+        --encoding={{ pg_encoding }}
+        --locale={{ pg_locale }}
+        --lc-collate={{ pg_lc_collate }}
+        --lc-ctype={{ pg_lc_ctype }}
+        --datadir={{ pg_expected_data_dir }}
+        {{ pg_version }}
+        {{ pg_cluster_name }}
+      when: not pg_cluster_conf_after_cleanup.stat.exists
+      notify: restart postgresql
+
+    - name: Check whether cluster config exists after create
+      ansible.builtin.stat:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+      register: pg_cluster_conf_final
+
+    - name: Fail if PostgreSQL cluster config still does not exist
+      ansible.builtin.fail:
+        msg: >-
+          Expected PostgreSQL config file was not created:
+          /etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf.
+          Run 'pg_lsclusters' and check the pg_createcluster output on the target host.
+      when: not pg_cluster_conf_final.stat.exists
+
+    - name: Configure postgresql.conf to listen on configured addresses
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+        regexp: '^#?listen_addresses\s*='
+        line: "listen_addresses = '{{ pg_listen_addresses }}'"
+      notify: restart postgresql
+
+    - name: Configure PostgreSQL cluster port
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/postgresql.conf"
+        regexp: '^#?port\s*='
+        line: "port = {{ pg_port }}"
+      notify: restart postgresql
+
+    - name: Allow remote connections in pg_hba.conf
+      become_user: postgres
+      community.postgresql.postgresql_pg_hba:
+        dest: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}/pg_hba.conf"
+        contype: host
+        users: all
+        databases: all
+        address: "{{ pg_allowed_cidr }}"
+        method: scram-sha-256
+      notify: restart postgresql
+
+    - name: Apply pending PostgreSQL configuration changes before verification
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure PostgreSQL service is started and enabled
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Ensure PostgreSQL {{ pg_version }}/{{ pg_cluster_name }} cluster is online
+      ansible.builtin.command: >-
+        pg_ctlcluster {{ pg_version }} {{ pg_cluster_name }} start
+      register: pg_ctlcluster_start
+      changed_when: "'server started' in (pg_ctlcluster_start.stdout | default('')) or 'server starting' in (pg_ctlcluster_start.stdout | default(''))"
+      failed_when:
+        - pg_ctlcluster_start.rc != 0
+        - "'already running' not in (pg_ctlcluster_start.stderr | default(''))"
+
+    - name: Refresh registered PostgreSQL clusters after start
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: pg_lsclusters_after_start
+      changed_when: false
+
+    - name: Show PostgreSQL cluster status
+      ansible.builtin.debug:
+        msg: "{{ pg_lsclusters_after_start.stdout_lines }}"
+
+    - name: Verify cluster locale/collation/encoding
+      become_user: postgres
+      ansible.builtin.command: >-
+        psql -p {{ pg_port }} -d postgres -tAc
+        "select pg_encoding_to_char(encoding), datcollate, datctype from pg_database where datname = current_database()"
+      register: pg_locale_check
+      changed_when: false
+
+    - name: Parse verified cluster locale/collation/encoding
+      ansible.builtin.set_fact:
+        pg_locale_parts: "{{ pg_locale_check.stdout.split('|') }}"
+
+    - name: Fail if cluster locale/collation/encoding do not match requested values
+      ansible.builtin.assert:
+        that:
+          - pg_locale_parts | length == 3
+          - pg_locale_parts[0] == pg_encoding
+          - pg_locale_parts[1] == pg_lc_collate
+          - pg_locale_parts[2] == pg_lc_ctype
+        fail_msg: >-
+          PostgreSQL cluster exists, but its encoding/collation/ctype does not match the requested values.
+          Found: {{ pg_locale_check.stdout }}.
+          Requested: {{ pg_encoding }}, {{ pg_lc_collate }}, {{ pg_lc_ctype }}.
+          PostgreSQL cannot change database collation/encoding in-place. Backup, set pg_rebuild_cluster=true,
+          and rerun only if you intentionally want the cluster rebuilt.
+
+    - name: Create PostgreSQL admin user
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ admin_user }}"
+        password: "{{ admin_password }}"
+        role_attr_flags: "LOGIN,SUPERUSER,CREATEROLE,CREATEDB,REPLICATION,BYPASSRLS"
+        state: present
+
+    - name: Create PostgreSQL application database
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ admin_user }}"
+        encoding: "{{ pg_encoding }}"
+        lc_collate: "{{ pg_lc_collate }}"
+        lc_ctype: "{{ pg_lc_ctype }}"
+        template: template0
+        state: present
+
+  handlers:
+    - name: restart postgresql
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
